@@ -599,6 +599,28 @@ class EdgeArtifactAnalyzer:
                     f.write(f"Context before: {redaction.context_before}\n")
                     f.write(f"Context after: {redaction.context_after}\n")
 
+            # Filter colliding character ink from edge images before analysis.
+            # This removes neighboring visible character bleed so that
+            # detect_edge_artifact and match_edge_to_characters only see
+            # genuine hidden-text artifacts.
+            collisions = self._get_colliding_characters(
+                pdf_path, page_num, redaction.rect, margin_pt=10
+            )
+            if collisions:
+                self._filter_edge_collisions(
+                    edges_data, redaction.rect, collisions, zoom
+                )
+
+                # Save filtered edge images for debugging
+                if save_debug:
+                    redaction_dir = debug_path / f"redaction_{redaction_idx:02d}"
+                    for edge_name, edge_img in edges_data.items():
+                        if edge_img is not None and edge_img.size > 0:
+                            cv2.imwrite(
+                                str(redaction_dir / f"{edge_name}_filtered.png"),
+                                edge_img
+                            )
+
             # Analyze each edge
             for edge_type in ["left", "right", "top", "bottom"]:
                 edge_img = edges_data.get(edge_type)
@@ -729,9 +751,43 @@ class EdgeArtifactAnalyzer:
 
         artifact_only = np.full_like(gray, 255)  # Start with white
 
+        # Build collision mask after finding the black box, so we can exclude
+        # redaction pixels from being counted as "character ink"
+        collision_mask = np.zeros(gray.shape[:2], dtype=bool)
+        collisions = self._get_colliding_characters(
+            pdf_path, page_num, redaction_rect, margin_pt=margin + 1
+        )
+
         if contours:
             largest = max(contours, key=cv2.contourArea)
             box_x, box_y, box_w, box_h = cv2.boundingRect(largest)
+
+            # Build collision mask now that we know the black box bounds.
+            # Only count pixels as collision ink if they have actual character
+            # ink AND are outside the black redaction box.
+            img_origin_x = x0 - margin
+            img_origin_y = y0 - margin
+
+            # Create a mask of the black box interior to exclude
+            black_box_mask = np.zeros(gray.shape[:2], dtype=bool)
+            black_box_mask[box_y:box_y+box_h, box_x:box_x+box_w] = True
+
+            for col in collisions:
+                cb = col["bbox"]
+                px0 = max(0, int((cb[0] - img_origin_x) * zoom))
+                py0 = max(0, int((cb[1] - img_origin_y) * zoom))
+                px1 = min(gray.shape[1], int((cb[2] - img_origin_x) * zoom))
+                py1 = min(gray.shape[0], int((cb[3] - img_origin_y) * zoom))
+
+                if px1 <= px0 or py1 <= py0:
+                    continue
+
+                # Only mask pixels that have ink AND are outside the black box
+                char_region = gray[py0:py1, px0:px1]
+                box_region = black_box_mask[py0:py1, px0:px1]
+                collision_mask[py0:py1, px0:px1] |= (
+                    (char_region < 245) & ~box_region
+                )
 
             # Step 2: Extract the gray edge zones and analyze for non-uniformity
             edge_width = 12  # pixels of edge zone to analyze
@@ -752,7 +808,8 @@ class EdgeArtifactAnalyzer:
                         if deviation > 10:  # Non-uniform = character artifact
                             img_x = max(0, box_x - edge_width) + local_x
                             img_y = box_y + local_y
-                            artifact_only[img_y, img_x] = gray[img_y, img_x]
+                            if not collision_mask[img_y, img_x]:
+                                artifact_only[img_y, img_x] = gray[img_y, img_x]
 
             # RIGHT edge
             right_zone = gray[box_y:box_y+box_h, box_x+box_w-edge_width:min(gray.shape[1], box_x+box_w+edge_width)]
@@ -766,7 +823,7 @@ class EdgeArtifactAnalyzer:
                         if deviation > 10:
                             img_x = box_x + box_w - edge_width + local_x
                             img_y = box_y + local_y
-                            if 0 <= img_x < gray.shape[1]:
+                            if 0 <= img_x < gray.shape[1] and not collision_mask[img_y, img_x]:
                                 artifact_only[img_y, img_x] = gray[img_y, img_x]
 
             # TOP edge
@@ -782,7 +839,8 @@ class EdgeArtifactAnalyzer:
                         if deviation > 10:
                             img_x = box_x + local_x
                             img_y = max(0, box_y - edge_width) + local_y
-                            artifact_only[img_y, img_x] = gray[img_y, img_x]
+                            if not collision_mask[img_y, img_x]:
+                                artifact_only[img_y, img_x] = gray[img_y, img_x]
 
             # BOTTOM edge
             bottom_zone = gray[box_y+box_h-edge_width:min(gray.shape[0], box_y+box_h+edge_width), box_x:box_x+box_w]
@@ -796,10 +854,16 @@ class EdgeArtifactAnalyzer:
                         if deviation > 10:
                             img_x = box_x + local_x
                             img_y = box_y + box_h - edge_width + local_y
-                            if 0 <= img_y < gray.shape[0]:
+                            if 0 <= img_y < gray.shape[0] and not collision_mask[img_y, img_x]:
                                 artifact_only[img_y, img_x] = gray[img_y, img_x]
 
         cv2.imwrite(str(output_dir / "artifacts_only.png"), artifact_only)
+
+        # Save collision mask visualization for debugging
+        if np.any(collision_mask):
+            collision_vis = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+            collision_vis[collision_mask] = [0, 0, 255]  # Red for collision zones
+            cv2.imwrite(str(output_dir / "collision_mask.png"), collision_vis)
 
         # Create inverted version of artifacts-only (artifacts appear dark on white)
         artifacts_inverted = 255 - artifact_only
@@ -821,132 +885,491 @@ class EdgeArtifactAnalyzer:
 
         doc.close()
 
+    def _get_line_font_info(self, pdf_path: str, page_num: int,
+                            redaction_rect: tuple) -> dict:
+        """
+        Extract font metrics from the text span closest to the redaction.
+
+        Returns dict with: size, font, bbox, baseline_y (computed from ascender).
+        """
+        doc = fitz.open(pdf_path)
+        page = doc[page_num]
+
+        x0, y0, x1, y1 = redaction_rect
+        text_dict = page.get_text("dict")
+
+        best_span = None
+        best_dist = float("inf")
+
+        for block in text_dict.get("blocks", []):
+            if block.get("type") != 0:
+                continue
+
+            for line in block.get("lines", []):
+                for span in line.get("spans", []):
+                    sb = span.get("bbox", (0, 0, 0, 0))
+
+                    # Must overlap vertically with the redaction
+                    overlap = min(sb[3], y1) - max(sb[1], y0)
+                    if overlap < (y1 - y0) * 0.3:
+                        continue
+
+                    # Horizontal distance: prefer spans immediately adjacent
+                    if sb[2] <= x0:
+                        dist = x0 - sb[2]
+                    elif sb[0] >= x1:
+                        dist = sb[0] - x1
+                    else:
+                        continue
+
+                    if dist < best_dist:
+                        best_dist = dist
+                        best_span = span
+
+        doc.close()
+
+        if best_span:
+            size = best_span.get("size", 12.0)
+            sb = best_span.get("bbox", (0, 0, 0, 0))
+            ascender = best_span.get("ascender", 0.8)
+            # Baseline = span top + ascender * font_size
+            baseline_y = sb[1] + ascender * size
+            return {
+                "size": size,
+                "font": best_span.get("font"),
+                "bbox": sb,
+                "baseline_y": baseline_y,
+            }
+
+        return {"size": 12.0, "font": None, "bbox": None, "baseline_y": y1 - 2}
+
+    def _get_colliding_characters(self, pdf_path: str, page_num: int,
+                                   redaction_rect: tuple,
+                                   margin_pt: float = 2.0) -> list[dict]:
+        """
+        Find visible characters whose bounding boxes overlap or nearly touch
+        the redaction rect. These characters' anti-aliasing can bleed into the
+        redaction edge zone and create false artifacts.
+
+        Args:
+            pdf_path: Path to PDF
+            page_num: Page number
+            redaction_rect: (x0, y0, x1, y1) in PDF coordinates
+            margin_pt: Extra margin in PDF points to catch near-touches
+
+        Returns:
+            List of dicts with: char, bbox, edge (which redaction edge it collides with)
+        """
+        doc = fitz.open(pdf_path)
+        page = doc[page_num]
+
+        x0, y0, x1, y1 = redaction_rect
+        text_dict = page.get_text("rawdict")
+
+        collisions = []
+
+        for block in text_dict.get("blocks", []):
+            if block.get("type") != 0:
+                continue
+
+            for line in block.get("lines", []):
+                for span in line.get("spans", []):
+                    chars = span.get("chars", [])
+                    for ch in chars:
+                        cb = ch.get("bbox", (0, 0, 0, 0))
+                        c = ch.get("c", "")
+
+                        # Skip chars fully inside the redaction (they're hidden)
+                        if cb[0] >= x0 and cb[2] <= x1 and cb[1] >= y0 and cb[3] <= y1:
+                            continue
+
+                        # Check if char bbox overlaps the expanded redaction rect
+                        if (cb[2] < x0 - margin_pt or cb[0] > x1 + margin_pt or
+                                cb[3] < y0 - margin_pt or cb[1] > y1 + margin_pt):
+                            continue
+
+                        # Determine which edge(s) this character collides with.
+                        # Require significant overlap in the perpendicular axis
+                        # so a char on the line above doesn't count as "left".
+                        edges = []
+                        v_overlap = min(cb[3], y1) - max(cb[1], y0)
+                        h_overlap = min(cb[2], x1) - max(cb[0], x0)
+                        redaction_h = y1 - y0
+                        redaction_w = x1 - x0
+
+                        # Top/bottom: char above/below, needs horizontal overlap
+                        if cb[1] < y0 and cb[3] > y0 - margin_pt and h_overlap > 0:
+                            edges.append("top")
+                        if cb[3] > y1 and cb[1] < y1 + margin_pt and h_overlap > 0:
+                            edges.append("bottom")
+                        # Left/right: char beside, needs significant vertical overlap
+                        # (at least 30% of redaction height)
+                        if (cb[0] < x0 and cb[2] > x0 - margin_pt
+                                and v_overlap > redaction_h * 0.3):
+                            edges.append("left")
+                        if (cb[2] > x1 and cb[0] < x1 + margin_pt
+                                and v_overlap > redaction_h * 0.3):
+                            edges.append("right")
+
+                        if edges:
+                            collisions.append({
+                                "char": c,
+                                "bbox": cb,
+                                "edges": edges,
+                            })
+
+        doc.close()
+        return collisions
+
+    def _filter_edge_collisions(self, edges_data: dict, redaction_rect: tuple,
+                                 collisions: list, zoom: float) -> None:
+        """
+        Remove colliding character ink from edge images before analysis.
+
+        For each edge, finds collision character bboxes that affect that edge,
+        converts to pixel coords within the edge image, and sets ink pixels
+        (< 245 and > 15) to white (255). This removes neighboring character
+        bleed while preserving the redaction's black box and background.
+
+        Modifies edges_data in-place.
+        """
+        if not collisions:
+            return
+
+        x0, y0, x1, y1 = redaction_rect
+        edge_margin = 8  # Must match extract_all_edges
+
+        # Same clip rects as extract_all_edges
+        edge_clips = {
+            "left":   (x0 - edge_margin, y0 - 2, x0 + 4, y1 + 2),
+            "right":  (x1 - 4, y0 - 2, x1 + edge_margin, y1 + 2),
+            "top":    (x0 - 2, y0 - edge_margin, x1 + 2, y0 + 4),
+            "bottom": (x0 - 2, y1 - 4, x1 + 2, y1 + edge_margin),
+        }
+
+        for edge_type, edge_img in edges_data.items():
+            if edge_img is None or edge_img.size == 0:
+                continue
+
+            clip = edge_clips[edge_type]
+            clip_x0, clip_y0 = clip[0], clip[1]
+
+            for col in collisions:
+                if edge_type not in col["edges"]:
+                    continue
+
+                cb = col["bbox"]
+                px0 = max(0, int((cb[0] - clip_x0) * zoom))
+                py0 = max(0, int((cb[1] - clip_y0) * zoom))
+                px1 = min(edge_img.shape[1], int((cb[2] - clip_x0) * zoom))
+                py1 = min(edge_img.shape[0], int((cb[3] - clip_y0) * zoom))
+
+                if px1 <= px0 or py1 <= py0:
+                    continue
+
+                # Only whiteout pixels with actual ink (< 245) that
+                # aren't the pure-black redaction box interior (> 15).
+                # This preserves the box and background while removing
+                # neighboring character bleed.
+                region = edge_img[py0:py1, px0:px1]
+                ink_not_box = (region < 245) & (region > 15)
+                edge_img[py0:py1, px0:px1] = np.where(
+                    ink_not_box, 255, region
+                )
+
+    def _measure_char_edge_widths(self, edge_type: str = "bottom") -> dict[str, int]:
+        """
+        Measure the bottom/top edge width of each character at the reference font size.
+        Returns dict mapping char -> width in pixels at self.font_size.
+        """
+        chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.,;:'-@_!?"
+        widths = {}
+
+        for char in chars:
+            img = Image.new('L', (120, 140), color=255)
+            draw = ImageDraw.Draw(img)
+            draw.text((20, 20), char, font=self.font, fill=0)
+            arr = np.array(img)
+
+            non_white = np.where(arr < 250)
+            if len(non_white[0]) == 0:
+                continue
+
+            y_min, y_max = non_white[0].min(), non_white[0].max()
+            x_min, x_max = non_white[1].min(), non_white[1].max()
+
+            if edge_type == "bottom":
+                edge_row = arr[y_max, x_min:x_max+1]
+            elif edge_type == "top":
+                edge_row = arr[y_min, x_min:x_max+1]
+            else:
+                continue
+
+            dark_px = np.where(edge_row < 200)[0]
+            if len(dark_px) > 0:
+                widths[char] = dark_px[-1] - dark_px[0] + 1
+
+        return widths
+
+    def match_cluster_to_char(self, cluster_width_px: float, zoom: float,
+                               font_size: float, edge_type: str = "bottom",
+                               top_n: int = 5) -> list[tuple[str, float]]:
+        """
+        Match a single artifact cluster to candidate characters based on width.
+
+        The cluster width (in pixels) is compared to the expected bottom/top
+        edge width of each character, scaled to the rendering parameters.
+        """
+        ref_widths = self._measure_char_edge_widths(edge_type)
+        if not ref_widths:
+            return []
+
+        # Scale factor: cluster is rendered at (font_size * zoom) effective size,
+        # reference chars are rendered at self.font_size
+        scale = (font_size * zoom) / self.font_size
+
+        scores = []
+        for char, ref_w in ref_widths.items():
+            expected_px = ref_w * scale
+            if expected_px < 1:
+                continue
+
+            # Score: how close is the cluster width to the expected width?
+            # Use ratio-based scoring (1.0 = perfect match)
+            ratio = min(cluster_width_px, expected_px) / max(cluster_width_px, expected_px)
+            scores.append((char, ratio))
+
+        scores.sort(key=lambda x: x[1], reverse=True)
+        return scores[:top_n]
+
+    def _find_artifact_clusters(self, artifacts_gray: np.ndarray,
+                                 box_bounds: tuple) -> dict:
+        """
+        Find clusters of artifact pixels and classify them by edge.
+
+        Returns dict with 'left', 'right', 'top', 'bottom' lists of clusters.
+        Each cluster is {'x_center': float, 'y_center': float, 'width': int, ...}
+        """
+        box_x, box_y, box_w, box_h = box_bounds
+        edge_width = 12
+
+        ys, xs = np.where(artifacts_gray < 245)
+        if len(xs) == 0:
+            return {"left": [], "right": [], "top": [], "bottom": []}
+
+        # Classify each artifact pixel by which edge it's on
+        edge_pixels = {"left": [], "right": [], "top": [], "bottom": []}
+        for px, py in zip(xs, ys):
+            if py >= box_y and py <= box_y + box_h:
+                if px < box_x + edge_width:
+                    edge_pixels["left"].append((px, py))
+                elif px > box_x + box_w - edge_width:
+                    edge_pixels["right"].append((px, py))
+            if px >= box_x and px <= box_x + box_w:
+                if py < box_y + edge_width:
+                    edge_pixels["top"].append((px, py))
+                elif py > box_y + box_h - edge_width:
+                    edge_pixels["bottom"].append((px, py))
+
+        result = {}
+        for edge_name, pixels in edge_pixels.items():
+            if not pixels:
+                result[edge_name] = []
+                continue
+
+            # Cluster by the axis parallel to the edge
+            # Bottom/top: cluster by x (horizontal position)
+            # Left/right: cluster by y (vertical position)
+            if edge_name in ("bottom", "top"):
+                positions = sorted(set(p[0] for p in pixels))
+            else:
+                positions = sorted(set(p[1] for p in pixels))
+
+            clusters = []
+            if positions:
+                current = [positions[0]]
+                for i in range(1, len(positions)):
+                    if positions[i] - positions[i - 1] <= 5:
+                        current.append(positions[i])
+                    else:
+                        clusters.append(current)
+                        current = [positions[i]]
+                clusters.append(current)
+
+            cluster_infos = []
+            for c in clusters:
+                center = (min(c) + max(c)) / 2
+                width = max(c) - min(c) + 1
+                cluster_infos.append({
+                    "center": center,
+                    "min": min(c),
+                    "max": max(c),
+                    "width": width,
+                })
+
+            result[edge_name] = cluster_infos
+
+        return result
+
     def _save_character_overlay(self, pdf_path: str, page_num: int,
                                  redaction, result: dict, output_dir: Path,
                                  zoom: float = 24.0):
         """
-        Render the most likely characters overlaid on the redaction area.
-        Uses the already-generated artifacts_only.png as the base.
+        Place candidate characters at positions determined by artifact analysis.
+
+        Uses artifact cluster positions from artifacts_only.png to determine WHERE
+        characters are, then inserts candidates at those exact PDF coordinates.
         """
-        # Load the artifacts_only image that was already generated
-        artifacts_only_path = output_dir / "artifacts_only.png"
-        if artifacts_only_path.exists():
-            base_img = cv2.imread(str(artifacts_only_path))
-            if base_img is None:
-                base_img = np.full((200, 400, 3), 255, dtype=np.uint8)
-        else:
-            base_img = np.full((200, 400, 3), 255, dtype=np.uint8)
-
-        # Calculate redaction position for text placement
         x0, y0, x1, y1 = redaction.rect
-        margin = 15  # Should match _save_redaction_artifact_view margin
-        redaction_h = int((y1 - y0) * zoom)
-        redaction_w = int((x1 - x0) * zoom)
-        margin_px = int(margin * zoom)
+        margin = 15
 
-        rx0 = margin_px
-        ry0 = margin_px
-        rx1 = rx0 + redaction_w
-        ry1 = ry0 + redaction_h
+        # Get font info from the nearest text span on the same line
+        font_info = self._get_line_font_info(pdf_path, page_num, redaction.rect)
+        font_size = font_info["size"]
+        text_baseline_y = font_info["baseline_y"]
 
-        # Get candidate characters
+        # Get candidate characters per edge
         first_chars = result.get("first_char_candidates", [])
         last_chars = result.get("last_char_candidates", [])
+        descender_chars = result.get("descender_candidates", [])
+        ascender_chars = result.get("ascender_candidates", [])
 
-        # Build candidate string
-        if first_chars and last_chars:
-            first_char = first_chars[0][0]
-            last_char = last_chars[0][0]
-            est_chars = result.get("estimated_chars_avg", 5)
+        # Load artifacts_only to find character positions
+        artifacts_path = output_dir / "artifacts_only.png"
+        artifacts_gray = None
+        artifact_clusters = {"left": [], "right": [], "top": [], "bottom": []}
 
-            if est_chars > 2:
-                middle = "?" * (est_chars - 2)
-                candidate_str = f"{first_char}{middle}{last_char}"
-            else:
-                candidate_str = f"{first_char}{last_char}"
-        elif first_chars:
-            candidate_str = first_chars[0][0] + "?" * (result.get("estimated_chars_avg", 3) - 1)
-        elif last_chars:
-            candidate_str = "?" * (result.get("estimated_chars_avg", 3) - 1) + last_chars[0][0]
-        else:
-            candidate_str = "?" * result.get("estimated_chars_avg", 3)
+        if artifacts_path.exists():
+            artifacts_gray = cv2.imread(str(artifacts_path), cv2.IMREAD_GRAYSCALE)
+            if artifacts_gray is not None:
+                # Find the black box bounds in the context image
+                ctx_path = output_dir / "redaction_context.png"
+                if ctx_path.exists():
+                    ctx_gray = cv2.imread(str(ctx_path), cv2.IMREAD_GRAYSCALE)
+                    if ctx_gray is not None:
+                        _, black_mask = cv2.threshold(ctx_gray, 15, 255, cv2.THRESH_BINARY_INV)
+                        contours, _ = cv2.findContours(black_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                        if contours:
+                            largest = max(contours, key=cv2.contourArea)
+                            box_bounds = cv2.boundingRect(largest)
+                            artifact_clusters = self._find_artifact_clusters(
+                                artifacts_gray, box_bounds
+                            )
 
-        # Create overlay with artifacts visible
-        overlay_img = base_img.copy()
+        # Open a fresh copy of the PDF to draw on
+        doc = fitz.open(pdf_path)
+        page = doc[page_num]
 
-        # Render text using PIL for better font support
-        overlay_pil = Image.fromarray(cv2.cvtColor(overlay_img, cv2.COLOR_BGR2RGB))
-        draw = ImageDraw.Draw(overlay_pil)
+        # Cover the redaction with a white rectangle
+        pad = 1
+        white_rect = fitz.Rect(x0 - pad, y0 - pad, x1 + pad, y1 + pad)
+        page.draw_rect(white_rect, color=(1, 1, 1), fill=(1, 1, 1))
 
-        # Calculate font size based on redaction height
-        font_size = max(12, int(redaction_h * 0.8))
-        try:
-            font = ImageFont.truetype(
-                "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
-                font_size
+        # Image coordinate origin: PDF (x0 - margin, y0 - margin) = pixel (0, 0)
+        img_origin_x = x0 - margin
+        img_origin_y = y0 - margin
+
+        # Insert characters at artifact-detected positions
+        chars_placed = 0
+
+        # Left edge artifacts → first character
+        if artifact_clusters["left"] and first_chars:
+            char = first_chars[0][0]
+            page.insert_text(
+                fitz.Point(x0, text_baseline_y),
+                char, fontname="tiro", fontsize=font_size, color=(0.7, 0, 0),
             )
-        except:
-            font = self.font
+            chars_placed += 1
 
-        # Get text size and position
-        bbox = draw.textbbox((0, 0), candidate_str, font=font)
-        text_w = bbox[2] - bbox[0]
-        text_h = bbox[3] - bbox[1]
+        # Right edge artifacts → last character
+        if artifact_clusters["right"] and last_chars:
+            char = last_chars[0][0]
+            # Position at right edge minus approximate char width
+            char_width = font_size * 0.5  # rough estimate
+            page.insert_text(
+                fitz.Point(x1 - char_width, text_baseline_y),
+                char, fontname="tiro", fontsize=font_size, color=(0.7, 0, 0),
+            )
+            chars_placed += 1
 
-        # Center text in redaction area
-        text_x = rx0 + (redaction_w - text_w) // 2
-        text_y = ry0 + (redaction_h - text_h) // 2 - bbox[1]
+        # Bottom edge artifacts → per-cluster character matching by width
+        for cluster in artifact_clusters.get("bottom", []):
+            pdf_x = cluster["center"] / zoom + img_origin_x
+            if not (x0 <= pdf_x <= x1):
+                continue
 
-        # Draw text in red to show it's a guess
-        draw.text((text_x, text_y), candidate_str, font=font, fill=(200, 0, 0))
+            # Match this specific cluster to a character based on its width
+            matches = self.match_cluster_to_char(
+                cluster["width"], zoom, font_size, edge_type="bottom"
+            )
+            if matches:
+                char, score = matches[0]
+                char_w_offset = font_size * 0.3
+                page.insert_text(
+                    fitz.Point(pdf_x - char_w_offset, text_baseline_y),
+                    char, fontname="tiro", fontsize=font_size,
+                    color=(0, 0, 0.7),  # Blue for bottom-edge matches
+                )
+                chars_placed += 1
 
-        # Convert back to OpenCV
-        overlay_img = cv2.cvtColor(np.array(overlay_pil), cv2.COLOR_RGB2BGR)
+        # Top edge artifacts → per-cluster character matching by width
+        for cluster in artifact_clusters.get("top", []):
+            pdf_x = cluster["center"] / zoom + img_origin_x
+            if not (x0 <= pdf_x <= x1):
+                continue
 
-        # Add confidence annotation
-        conf_text = f"Est: {candidate_str}"
+            matches = self.match_cluster_to_char(
+                cluster["width"], zoom, font_size, edge_type="top"
+            )
+            if matches:
+                char, score = matches[0]
+                char_w_offset = font_size * 0.3
+                page.insert_text(
+                    fitz.Point(pdf_x - char_w_offset, text_baseline_y),
+                    char, fontname="tiro", fontsize=font_size,
+                    color=(0, 0.5, 0),  # Green for top-edge matches
+                )
+                chars_placed += 1
+
+        # Render the modified page
+        clip = fitz.Rect(x0 - margin, y0 - margin, x1 + margin, y1 + margin)
+        mat = fitz.Matrix(zoom, zoom)
+        pix = page.get_pixmap(matrix=mat, clip=clip)
+
+        img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(
+            pix.height, pix.width, pix.n
+        )
+        if pix.n >= 3:
+            img_bgr = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
+        else:
+            img_bgr = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+
+        # Overlay artifact pixels as bright markers
+        if artifacts_gray is not None:
+            if artifacts_gray.shape[:2] != img_bgr.shape[:2]:
+                artifacts_gray = cv2.resize(artifacts_gray, (img_bgr.shape[1], img_bgr.shape[0]))
+            artifact_mask = artifacts_gray < 245
+            img_bgr[artifact_mask] = [255, 100, 0]  # Blue markers
+
+        # Annotation
+        conf_parts = [f"{chars_placed} chars placed"]
         if first_chars:
-            conf_text += f" | First: {first_chars[0][0]}({first_chars[0][1]:.0%})"
+            conf_parts.append(f"First: {first_chars[0][0]}({first_chars[0][1]:.0%})")
         if last_chars:
-            conf_text += f" | Last: {last_chars[0][0]}({last_chars[0][1]:.0%})"
-
-        cv2.putText(overlay_img, conf_text, (5, overlay_img.shape[0] - 10),
+            conf_parts.append(f"Last: {last_chars[0][0]}({last_chars[0][1]:.0%})")
+        bottom_count = len(artifact_clusters.get("bottom", []))
+        top_count = len(artifact_clusters.get("top", []))
+        if bottom_count:
+            conf_parts.append(f"Bottom: {bottom_count} positions")
+        if top_count:
+            conf_parts.append(f"Top: {top_count} positions")
+        conf_text = " | ".join(conf_parts)
+        cv2.putText(img_bgr, conf_text, (5, img_bgr.shape[0] - 10),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.4, (0, 0, 200), 1)
 
-        cv2.imwrite(str(output_dir / "candidate_overlay.png"), overlay_img)
+        cv2.imwrite(str(output_dir / "candidate_overlay.png"), img_bgr)
 
-        # Also create variations with top 3 candidates
-        for i, (first_c, first_conf) in enumerate(first_chars[:3]):
-            for j, (last_c, last_conf) in enumerate(last_chars[:3]):
-                if i == 0 and j == 0:
-                    continue  # Already saved as main
-
-                var_img = base_img.copy()
-                cv2.rectangle(var_img, (rx0, ry0), (rx1, ry1), (255, 255, 255), -1)
-
-                est_chars = result.get("estimated_chars_avg", 5)
-                if est_chars > 2:
-                    var_str = f"{first_c}{'?' * (est_chars - 2)}{last_c}"
-                else:
-                    var_str = f"{first_c}{last_c}"
-
-                var_pil = Image.fromarray(cv2.cvtColor(var_img, cv2.COLOR_BGR2RGB))
-                var_draw = ImageDraw.Draw(var_pil)
-
-                bbox = var_draw.textbbox((0, 0), var_str, font=font)
-                text_w = bbox[2] - bbox[0]
-                text_x = rx0 + (redaction_w - text_w) // 2
-                text_y = ry0 + (redaction_h - text_h) // 2 - bbox[1]
-
-                var_draw.text((text_x, text_y), var_str, font=font, fill=(150, 0, 150))
-
-                var_img = cv2.cvtColor(np.array(var_pil), cv2.COLOR_RGB2BGR)
-                cv2.imwrite(str(output_dir / f"candidate_var_{i+1}_{j+1}.png"), var_img)
-
-                if i >= 1 and j >= 1:  # Limit variations
-                    break
-            if i >= 1:
-                break
+        doc.close()
 
     def extract_all_edges(self, pdf_path: str, page_num: int,
                           redaction_rect: tuple, zoom: float = 24.0) -> Optional[dict]:
