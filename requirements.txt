@@ -1,0 +1,7 @@
+torch
+transformers
+paddleocr
+lpips
+pillow
+opencv-python
+numpy
