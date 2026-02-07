@@ -636,8 +636,10 @@ class EdgeArtifactAnalyzer:
                     result["has_artifacts"] = True
 
                     # Match characters for this edge
-                    matches = self.match_edge_to_characters(edge_img, edge_type)
+                    matches, raw_cov, adj_cov = self.match_edge_to_characters(edge_img, edge_type)
                     result["edges"][edge_type]["candidates"] = matches
+                    result["edges"][edge_type]["raw_coverage"] = raw_cov
+                    result["edges"][edge_type]["coverage"] = adj_cov
 
                     # Store in appropriate candidate list
                     if edge_type == "left":
@@ -1272,8 +1274,9 @@ class EdgeArtifactAnalyzer:
         # Insert characters at artifact-detected positions
         chars_placed = 0
 
-        # Left edge artifacts → first character
-        if artifact_clusters["left"] and first_chars:
+        # Left edge → first character (position is always x0)
+        has_left = result["edges"]["left"]["has_artifacts"]
+        if has_left and first_chars:
             char = first_chars[0][0]
             page.insert_text(
                 fitz.Point(x0, text_baseline_y),
@@ -1281,8 +1284,9 @@ class EdgeArtifactAnalyzer:
             )
             chars_placed += 1
 
-        # Right edge artifacts → last character
-        if artifact_clusters["right"] and last_chars:
+        # Right edge → last character (position is always x1 - char_width)
+        has_right = result["edges"]["right"]["has_artifacts"]
+        if has_right and last_chars:
             char = last_chars[0][0]
             # Position at right edge minus approximate char width
             char_width = font_size * 0.5  # rough estimate
@@ -1418,6 +1422,61 @@ class EdgeArtifactAnalyzer:
             return cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
         return img
 
+    def _find_box_boundary(self, edge_image: np.ndarray,
+                            edge_type: str,
+                            half_width: int = 8) -> tuple:
+        """
+        Find the box edge boundary and box extent in an edge image.
+
+        Uses column/row medians to identify where the black box is, then
+        returns the boundary position, band width, and box row/col range.
+
+        Returns (boundary_index, half_width, box_start, box_end) or
+        (None, 0, 0, 0) if not found.
+        """
+        if edge_type in ["left", "right"]:
+            col_medians = np.median(edge_image, axis=0)
+            box_cols = np.where(col_medians < 15)[0]
+            if len(box_cols) == 0:
+                return None, 0, 0, 0
+
+            if edge_type == "left":
+                boundary = box_cols[0]
+            else:
+                boundary = box_cols[-1]
+
+            # Find box row extent: rows that have black pixels in box columns
+            if edge_type == "right":
+                box_region = edge_image[:, :boundary+1]
+            else:
+                box_region = edge_image[:, boundary:]
+            row_has_box = np.any(box_region < 15, axis=1)
+            box_rows = np.where(row_has_box)[0]
+            if len(box_rows) == 0:
+                return None, 0, 0, 0
+            return boundary, half_width, box_rows[0], box_rows[-1] + 1
+        else:
+            row_medians = np.median(edge_image, axis=1)
+            box_rows = np.where(row_medians < 15)[0]
+            if len(box_rows) == 0:
+                return None, 0, 0, 0
+
+            if edge_type == "top":
+                boundary = box_rows[0]
+            else:
+                boundary = box_rows[-1]
+
+            # Find box column extent
+            if edge_type == "bottom":
+                box_region = edge_image[:boundary+1, :]
+            else:
+                box_region = edge_image[boundary:, :]
+            col_has_box = np.any(box_region < 15, axis=0)
+            box_cols = np.where(col_has_box)[0]
+            if len(box_cols) == 0:
+                return None, 0, 0, 0
+            return boundary, half_width, box_cols[0], box_cols[-1] + 1
+
     def detect_edge_artifact(self, edge_image: np.ndarray,
                               edge_type: str) -> tuple[bool, float]:
         """
@@ -1435,17 +1494,23 @@ class EdgeArtifactAnalyzer:
         else:
             means = edge_image.mean(axis=1)
 
-        # Find the transition zone (not pure black or white)
-        transition = np.where((means > 30) & (means < 225))[0]
-
-        if len(transition) < 2:
+        # Find the box boundary and extent, then analyze a fixed band
+        # around the boundary. Also crop to just the box rows/cols to avoid
+        # bimodal deviation from margin areas.
+        boundary, half_width, box_start, box_end = self._find_box_boundary(edge_image, edge_type)
+        if boundary is None:
             return False, 0.0
 
-        # Extract transition zone
         if edge_type in ["left", "right"]:
-            zone = edge_image[:, transition[0]:transition[-1]+1]
+            t_start = max(0, boundary - half_width)
+            t_end = min(edge_image.shape[1], boundary + half_width + 1)
+            # Crop to box row extent (avoids margin rows)
+            zone = edge_image[box_start:box_end, t_start:t_end]
         else:
-            zone = edge_image[transition[0]:transition[-1]+1, :]
+            t_start = max(0, boundary - half_width)
+            t_end = min(edge_image.shape[0], boundary + half_width + 1)
+            # Crop to box column extent
+            zone = edge_image[t_start:t_end, box_start:box_end]
 
         if zone.size == 0:
             return False, 0.0
@@ -1488,38 +1553,33 @@ class EdgeArtifactAnalyzer:
         if edge_image is None or edge_image.size == 0:
             return []
 
-        # Step 1: Extract the deviation pattern from the edge
-        # For left/right edges: deviation = how each row differs from column mean
-        # For top/bottom edges: deviation = how each column differs from row mean
+        # Step 1: Find box boundary and extent, then crop to box rows/cols.
+        # This avoids bimodal deviation from margin areas where the box
+        # doesn't exist (white margin + black box = misleading mean).
+        boundary, half_width, box_start, box_end = self._find_box_boundary(edge_image, edge_type)
+        if boundary is None:
+            return []
 
         if edge_type in ["left", "right"]:
-            # Each column should be uniform (same value top to bottom)
-            # Deviations indicate character shapes
-            col_means = edge_image.mean(axis=0)
-            deviation = np.zeros_like(edge_image, dtype=np.float32)
-            for x in range(edge_image.shape[1]):
-                deviation[:, x] = edge_image[:, x].astype(np.float32) - col_means[x]
+            # Crop to box row extent and transition zone columns
+            t_start = max(0, boundary - half_width)
+            t_end = min(edge_image.shape[1], boundary + half_width + 1)
+            cropped = edge_image[box_start:box_end, t_start:t_end]
+            # Deviation from column mean within the cropped region
+            col_means = cropped.mean(axis=0)
+            artifact_deviation = np.zeros_like(cropped, dtype=np.float32)
+            for x in range(cropped.shape[1]):
+                artifact_deviation[:, x] = cropped[:, x].astype(np.float32) - col_means[x]
         else:
-            # Each row should be uniform (same value left to right)
-            # Deviations indicate character shapes (ascenders/descenders)
-            row_means = edge_image.mean(axis=1)
-            deviation = np.zeros_like(edge_image, dtype=np.float32)
-            for y in range(edge_image.shape[0]):
-                deviation[y, :] = edge_image[y, :].astype(np.float32) - row_means[y]
-
-        # Step 2: Find the transition zone where artifacts can exist
-        if edge_type in ["left", "right"]:
-            col_means_full = edge_image.mean(axis=0)
-            transition = np.where((col_means_full > 20) & (col_means_full < 235))[0]
-            if len(transition) == 0:
-                return []
-            artifact_deviation = deviation[:, transition[0]:transition[-1]+1]
-        else:
-            row_means_full = edge_image.mean(axis=1)
-            transition = np.where((row_means_full > 20) & (row_means_full < 235))[0]
-            if len(transition) == 0:
-                return []
-            artifact_deviation = deviation[transition[0]:transition[-1]+1, :]
+            # Crop to box column extent and transition zone rows
+            t_start = max(0, boundary - half_width)
+            t_end = min(edge_image.shape[0], boundary + half_width + 1)
+            cropped = edge_image[t_start:t_end, box_start:box_end]
+            # Deviation from row mean within the cropped region
+            row_means = cropped.mean(axis=1)
+            artifact_deviation = np.zeros_like(cropped, dtype=np.float32)
+            for y in range(cropped.shape[0]):
+                artifact_deviation[y, :] = cropped[y, :].astype(np.float32) - row_means[y]
 
         if artifact_deviation.size == 0:
             return []
@@ -1537,6 +1597,15 @@ class EdgeArtifactAnalyzer:
         # Normalize profile
         if deviation_profile.max() > 0:
             deviation_profile = deviation_profile / deviation_profile.max()
+
+        # Step 3b: Compute artifact coverage — what fraction of the profile
+        # has significant deviation. Use sqrt to soften the penalty:
+        # moderate coverage (0.25) → sqrt → 0.50 (reasonable)
+        # sparse coverage (0.06) → sqrt → 0.24 (heavy penalty)
+        # full coverage (1.0) → sqrt → 1.0 (no penalty)
+        significant = deviation_profile > 0.15
+        raw_coverage = significant.sum() / len(deviation_profile) if len(deviation_profile) > 0 else 0.0
+        coverage = np.sqrt(raw_coverage)
 
         # Step 4: Match against character deviation profiles
         # Characters to test based on edge type
@@ -1561,13 +1630,14 @@ class EdgeArtifactAnalyzer:
             if char_profile is None or len(char_profile) == 0:
                 continue
 
-            # Compare profiles using correlation
+            # Compare profiles using correlation, scaled by coverage
             score = self._compare_deviation_profiles(deviation_profile, char_profile)
+            score *= coverage
             if score > 0:
                 scores.append((char, score))
 
         scores.sort(key=lambda x: x[1], reverse=True)
-        return scores[:top_n]
+        return scores[:top_n], float(raw_coverage), float(coverage)
 
     def _get_char_deviation_profile(self, char: str, edge_type: str) -> Optional[np.ndarray]:
         """
