@@ -68,6 +68,10 @@ class EdgeArtifactAnalyzer:
         self.font_size = font_size
         self.font_path = font_path
         self._reference_patterns: dict[str, dict] = {}
+        # Cache for fitz-rendered character images: (fontname, fontsize, zoom, char) -> np.ndarray
+        self._fitz_char_cache: dict[tuple, np.ndarray] = {}
+        # Cache for fitz deviation profiles: (fontname, fontsize, zoom, char, edge_type) -> np.ndarray
+        self._fitz_profile_cache: dict[tuple, Optional[np.ndarray]] = {}
 
         # Load font
         if font_path and Path(font_path).exists():
@@ -606,8 +610,9 @@ class EdgeArtifactAnalyzer:
             collisions = self._get_colliding_characters(
                 pdf_path, page_num, redaction.rect, margin_pt=10
             )
+            collision_masks = {}
             if collisions:
-                self._filter_edge_collisions(
+                collision_masks = self._filter_edge_collisions(
                     edges_data, redaction.rect, collisions, zoom
                 )
 
@@ -621,22 +626,32 @@ class EdgeArtifactAnalyzer:
                                 edge_img
                             )
 
+            # Detect font info for this redaction to render matching reference chars
+            redaction_font_info = self._get_line_font_info(
+                pdf_path, page_num, redaction.rect)
+
             # Analyze each edge
             for edge_type in ["left", "right", "top", "bottom"]:
                 edge_img = edges_data.get(edge_type)
                 if edge_img is None or edge_img.size == 0:
                     continue
 
+                edge_collision_mask = collision_masks.get(edge_type)
+
                 # Check for artifacts in this edge
-                has_artifact, strength = self.detect_edge_artifact(edge_img, edge_type)
+                has_artifact, strength = self.detect_edge_artifact(
+                    edge_img, edge_type, collision_mask=edge_collision_mask)
                 result["edges"][edge_type]["has_artifacts"] = has_artifact
                 result["edges"][edge_type]["strength"] = strength
 
                 if has_artifact:
                     result["has_artifacts"] = True
 
-                    # Match characters for this edge
-                    matches, raw_cov, adj_cov = self.match_edge_to_characters(edge_img, edge_type)
+                    # Match characters for this edge, using fitz-rendered profiles
+                    # that match the actual PDF font and rendering engine
+                    matches, raw_cov, adj_cov = self.match_edge_to_characters(
+                        edge_img, edge_type, collision_mask=edge_collision_mask,
+                        font_info=redaction_font_info, zoom=zoom)
                     result["edges"][edge_type]["candidates"] = matches
                     result["edges"][edge_type]["raw_coverage"] = raw_cov
                     result["edges"][edge_type]["coverage"] = adj_cov
@@ -1024,7 +1039,7 @@ class EdgeArtifactAnalyzer:
         return collisions
 
     def _filter_edge_collisions(self, edges_data: dict, redaction_rect: tuple,
-                                 collisions: list, zoom: float) -> None:
+                                 collisions: list, zoom: float) -> dict:
         """
         Remove colliding character ink from edge images before analysis.
 
@@ -1033,10 +1048,13 @@ class EdgeArtifactAnalyzer:
         (< 245 and > 15) to white (255). This removes neighboring character
         bleed while preserving the redaction's black box and background.
 
-        Modifies edges_data in-place.
+        Modifies edges_data in-place. Returns a dict of boolean collision
+        masks per edge (True = pixel was collision-filtered) so that
+        downstream analysis can exclude these regions from statistics.
         """
+        collision_masks = {}
         if not collisions:
-            return
+            return collision_masks
 
         x0, y0, x1, y1 = redaction_rect
         edge_margin = 8  # Must match extract_all_edges
@@ -1053,6 +1071,7 @@ class EdgeArtifactAnalyzer:
             if edge_img is None or edge_img.size == 0:
                 continue
 
+            mask = np.zeros(edge_img.shape[:2], dtype=bool)
             clip = edge_clips[edge_type]
             clip_x0, clip_y0 = clip[0], clip[1]
 
@@ -1075,9 +1094,15 @@ class EdgeArtifactAnalyzer:
                 # neighboring character bleed.
                 region = edge_img[py0:py1, px0:px1]
                 ink_not_box = (region < 245) & (region > 15)
+                mask[py0:py1, px0:px1] |= ink_not_box
                 edge_img[py0:py1, px0:px1] = np.where(
                     ink_not_box, 255, region
                 )
+
+            if np.any(mask):
+                collision_masks[edge_type] = mask
+
+        return collision_masks
 
     def _measure_char_edge_widths(self, edge_type: str = "bottom") -> dict[str, int]:
         """
@@ -1478,21 +1503,17 @@ class EdgeArtifactAnalyzer:
             return boundary, half_width, box_cols[0], box_cols[-1] + 1
 
     def detect_edge_artifact(self, edge_image: np.ndarray,
-                              edge_type: str) -> tuple[bool, float]:
+                              edge_type: str,
+                              collision_mask: np.ndarray = None) -> tuple[bool, float]:
         """
         Detect if an edge image contains character artifacts.
 
         Returns (has_artifact, strength).
+        collision_mask: optional boolean mask (True = collision-filtered pixel,
+                        exclude from statistics).
         """
         if edge_image is None or edge_image.size == 0:
             return False, 0.0
-
-        # For left/right edges, analyze columns
-        # For top/bottom edges, analyze rows
-        if edge_type in ["left", "right"]:
-            means = edge_image.mean(axis=0)
-        else:
-            means = edge_image.mean(axis=1)
 
         # Find the box boundary and extent, then analyze a fixed band
         # around the boundary. Also crop to just the box rows/cols to avoid
@@ -1504,29 +1525,43 @@ class EdgeArtifactAnalyzer:
         if edge_type in ["left", "right"]:
             t_start = max(0, boundary - half_width)
             t_end = min(edge_image.shape[1], boundary + half_width + 1)
-            # Crop to box row extent (avoids margin rows)
             zone = edge_image[box_start:box_end, t_start:t_end]
+            zone_mask = collision_mask[box_start:box_end, t_start:t_end] if collision_mask is not None else None
         else:
             t_start = max(0, boundary - half_width)
             t_end = min(edge_image.shape[0], boundary + half_width + 1)
-            # Crop to box column extent
             zone = edge_image[t_start:t_end, box_start:box_end]
+            zone_mask = collision_mask[t_start:t_end, box_start:box_end] if collision_mask is not None else None
 
         if zone.size == 0:
             return False, 0.0
 
         # Check for non-uniform patterns (artifacts)
         # Uniform anti-aliasing has low variance across the perpendicular axis
+        # Exclude rows/cols that have collision-filtered pixels
         if edge_type in ["left", "right"]:
-            # Check variance across rows
-            row_stds = zone.std(axis=1)
+            if zone_mask is not None:
+                # Skip rows where any pixel was collision-filtered
+                clean_rows = ~zone_mask.any(axis=1)
+                clean_zone = zone[clean_rows]
+            else:
+                clean_zone = zone
+            if clean_zone.shape[0] == 0:
+                return False, 0.0
+            row_stds = clean_zone.std(axis=1)
             high_var_count = np.sum(row_stds > 15)
-            strength = high_var_count / zone.shape[0]
+            strength = high_var_count / clean_zone.shape[0]
         else:
-            # Check variance across columns
-            col_stds = zone.std(axis=0)
+            if zone_mask is not None:
+                clean_cols = ~zone_mask.any(axis=0)
+                clean_zone = zone[:, clean_cols]
+            else:
+                clean_zone = zone
+            if clean_zone.shape[1] == 0:
+                return False, 0.0
+            col_stds = clean_zone.std(axis=0)
             high_var_count = np.sum(col_stds > 15)
-            strength = high_var_count / zone.shape[1]
+            strength = high_var_count / clean_zone.shape[1]
 
         has_artifact = strength > 0.1  # At least 10% of rows/cols have artifacts
 
@@ -1534,7 +1569,10 @@ class EdgeArtifactAnalyzer:
 
     def match_edge_to_characters(self, edge_image: np.ndarray,
                                   edge_type: str,
-                                  top_n: int = 10) -> list[tuple[str, float]]:
+                                  top_n: int = 10,
+                                  collision_mask: np.ndarray = None,
+                                  font_info: dict = None,
+                                  zoom: float = 16.0) -> list[tuple[str, float]]:
         """
         Match an edge image against character patterns using deviation analysis.
 
@@ -1546,6 +1584,12 @@ class EdgeArtifactAnalyzer:
         Args:
             edge_image: The edge region image
             edge_type: 'left', 'right', 'top', or 'bottom'
+            collision_mask: optional boolean mask (True = collision-filtered pixel,
+                            exclude from mean/deviation computation).
+            font_info: dict with 'size' and 'font' from _get_line_font_info.
+                       When provided, reference characters are rendered with fitz
+                       using the detected font to match the PDF's rendering engine.
+            zoom: Zoom level used for rendering (must match analysis zoom).
 
         Returns:
             List of (character, confidence) tuples
@@ -1565,38 +1609,88 @@ class EdgeArtifactAnalyzer:
             t_start = max(0, boundary - half_width)
             t_end = min(edge_image.shape[1], boundary + half_width + 1)
             cropped = edge_image[box_start:box_end, t_start:t_end]
-            # Deviation from column mean within the cropped region
-            col_means = cropped.mean(axis=0)
+            cropped_mask = (collision_mask[box_start:box_end, t_start:t_end]
+                           if collision_mask is not None else None)
+
+            # Compute column means excluding collision pixels
+            col_means = np.zeros(cropped.shape[1], dtype=np.float32)
+            for x in range(cropped.shape[1]):
+                col = cropped[:, x].astype(np.float32)
+                if cropped_mask is not None:
+                    valid = ~cropped_mask[:, x]
+                    if valid.any():
+                        col_means[x] = col[valid].mean()
+                    else:
+                        col_means[x] = col.mean()
+                else:
+                    col_means[x] = col.mean()
+
+            # Deviation from column mean, zeroing out collision pixels
             artifact_deviation = np.zeros_like(cropped, dtype=np.float32)
             for x in range(cropped.shape[1]):
                 artifact_deviation[:, x] = cropped[:, x].astype(np.float32) - col_means[x]
+            if cropped_mask is not None:
+                artifact_deviation[cropped_mask] = 0.0
         else:
             # Crop to box column extent and transition zone rows
             t_start = max(0, boundary - half_width)
             t_end = min(edge_image.shape[0], boundary + half_width + 1)
             cropped = edge_image[t_start:t_end, box_start:box_end]
-            # Deviation from row mean within the cropped region
-            row_means = cropped.mean(axis=1)
+            cropped_mask = (collision_mask[t_start:t_end, box_start:box_end]
+                           if collision_mask is not None else None)
+
+            # Compute row means excluding collision pixels
+            row_means = np.zeros(cropped.shape[0], dtype=np.float32)
+            for y in range(cropped.shape[0]):
+                row = cropped[y, :].astype(np.float32)
+                if cropped_mask is not None:
+                    valid = ~cropped_mask[y, :]
+                    if valid.any():
+                        row_means[y] = row[valid].mean()
+                    else:
+                        row_means[y] = row.mean()
+                else:
+                    row_means[y] = row.mean()
+
+            # Deviation from row mean, zeroing out collision pixels
             artifact_deviation = np.zeros_like(cropped, dtype=np.float32)
             for y in range(cropped.shape[0]):
                 artifact_deviation[y, :] = cropped[y, :].astype(np.float32) - row_means[y]
+            if cropped_mask is not None:
+                artifact_deviation[cropped_mask] = 0.0
 
         if artifact_deviation.size == 0:
             return []
 
         # Step 3: Convert deviation to a 1D profile for matching
         # This profile represents the "shape" of the character edge
+        # Exclude collision-affected rows/cols from the profile
         if edge_type in ["left", "right"]:
             # Profile along the height (vertical profile of character edge)
             # Use absolute deviation - we care about the magnitude of deviation
             deviation_profile = np.abs(artifact_deviation).max(axis=1)
+            # Zero out rows that had collision pixels (entire row is unreliable)
+            if cropped_mask is not None:
+                collision_rows = cropped_mask.any(axis=1)
+                deviation_profile[collision_rows] = 0.0
         else:
             # Profile along the width (horizontal profile for ascenders/descenders)
             deviation_profile = np.abs(artifact_deviation).max(axis=0)
+            if cropped_mask is not None:
+                collision_cols = cropped_mask.any(axis=0)
+                deviation_profile[collision_cols] = 0.0
+
+        # Reject if max deviation is too small — below this threshold the
+        # "signal" is just sub-pixel anti-aliasing noise, not a real character
+        # artifact.  Real artifacts produce deviations of 20-250 gray levels;
+        # noise is typically < 10.
+        max_abs_deviation = deviation_profile.max()
+        if max_abs_deviation < 12:
+            return [], 0.0, 0.0
 
         # Normalize profile
-        if deviation_profile.max() > 0:
-            deviation_profile = deviation_profile / deviation_profile.max()
+        if max_abs_deviation > 0:
+            deviation_profile = deviation_profile / max_abs_deviation
 
         # Step 3b: Compute artifact coverage — what fraction of the profile
         # has significant deviation. Use sqrt to soften the penalty:
@@ -1623,10 +1717,35 @@ class EdgeArtifactAnalyzer:
             # Last char (right edge) - could be lowercase
             chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 
+        # Determine whether to use fitz-rendered profiles (preferred) or PIL fallback.
+        # fitz rendering matches the actual PDF rendering engine for accurate profiles.
+        use_fitz = False
+        fitz_fontname = "tiro"
+        fitz_fontsize = 12.0
+        if font_info:
+            fitz_fontsize = font_info.get("size", 12.0)
+            # Map PDF font names to fitz built-in names
+            pdf_font = font_info.get("font", "")
+            if pdf_font and "times" in pdf_font.lower():
+                fitz_fontname = "tiro"  # Times-Roman
+            elif pdf_font and "arial" in pdf_font.lower():
+                fitz_fontname = "helv"  # Helvetica (closest to Arial)
+            elif pdf_font and "helvetica" in pdf_font.lower():
+                fitz_fontname = "helv"
+            elif pdf_font and "courier" in pdf_font.lower():
+                fitz_fontname = "cour"
+            else:
+                fitz_fontname = "tiro"  # Default to Times-Roman for serif docs
+            use_fitz = True
+
         scores = []
         for char in chars:
             # Generate deviation profile for this character's edge
-            char_profile = self._get_char_deviation_profile(char, edge_type)
+            if use_fitz:
+                char_profile = self._get_char_deviation_profile_fitz(
+                    char, edge_type, fitz_fontname, fitz_fontsize, zoom)
+            else:
+                char_profile = self._get_char_deviation_profile(char, edge_type)
             if char_profile is None or len(char_profile) == 0:
                 continue
 
@@ -1638,6 +1757,144 @@ class EdgeArtifactAnalyzer:
 
         scores.sort(key=lambda x: x[1], reverse=True)
         return scores[:top_n], float(raw_coverage), float(coverage)
+
+    def _render_char_fitz(self, char: str, fontname: str = "tiro",
+                          fontsize: float = 12.0, zoom: float = 16.0) -> Optional[np.ndarray]:
+        """
+        Render a single character using fitz/MuPDF, matching how the PDF renders text.
+
+        Creates a tiny in-memory PDF, inserts the character, and renders it
+        at the specified zoom. This ensures reference profiles match the actual
+        rendering engine's glyph shapes.
+
+        Returns grayscale numpy array of the rendered character, or None on failure.
+        """
+        cache_key = (fontname, fontsize, zoom, char)
+        if cache_key in self._fitz_char_cache:
+            return self._fitz_char_cache[cache_key]
+
+        try:
+            # Create a small page with generous margins
+            doc = fitz.open()
+            page = doc.new_page(width=100, height=100)
+
+            # Insert character at a known baseline position
+            baseline_y = 60.0
+            x_pos = 30.0
+            page.insert_text(
+                fitz.Point(x_pos, baseline_y),
+                char,
+                fontname=fontname,
+                fontsize=fontsize,
+            )
+
+            # Render at the same zoom used for analysis
+            mat = fitz.Matrix(zoom, zoom)
+            pix = page.get_pixmap(matrix=mat, alpha=False)
+            img_bytes = pix.tobytes("png")
+            doc.close()
+
+            # Convert to grayscale numpy array
+            nparr = np.frombuffer(img_bytes, np.uint8)
+            img = cv2.imdecode(nparr, cv2.IMREAD_GRAYSCALE)
+            if img is None:
+                return None
+
+            self._fitz_char_cache[cache_key] = img
+            return img
+
+        except Exception:
+            return None
+
+    def _get_char_deviation_profile_fitz(self, char: str, edge_type: str,
+                                          fontname: str = "tiro",
+                                          fontsize: float = 12.0,
+                                          zoom: float = 16.0) -> Optional[np.ndarray]:
+        """
+        Generate deviation profile using fitz-rendered character (matches PDF rendering).
+
+        Same logic as _get_char_deviation_profile but renders with MuPDF instead of PIL,
+        ensuring glyph shapes match what appears in the actual PDF.
+        """
+        cache_key = (fontname, fontsize, zoom, char, edge_type)
+        if cache_key in self._fitz_profile_cache:
+            return self._fitz_profile_cache[cache_key]
+
+        try:
+            char_arr = self._render_char_fitz(char, fontname, fontsize, zoom)
+            if char_arr is None:
+                return None
+
+            # Find character bounds (non-white pixels)
+            non_white = np.where(char_arr < 250)
+            if len(non_white[0]) == 0:
+                self._fitz_profile_cache[cache_key] = None
+                return None
+
+            y_min, y_max = non_white[0].min(), non_white[0].max()
+            x_min, x_max = non_white[1].min(), non_white[1].max()
+
+            # Extract edge profile — same logic as _get_char_deviation_profile
+            if edge_type == "left":
+                profile = []
+                for y in range(y_min, y_max + 1):
+                    row = char_arr[y, x_min:x_max+1]
+                    dark_pixels = np.where(row < 200)[0]
+                    if len(dark_pixels) > 0:
+                        profile.append(dark_pixels[0])
+                    else:
+                        profile.append(x_max - x_min)
+                profile = np.array(profile, dtype=np.float32)
+                if profile.max() > 0:
+                    profile = 1.0 - (profile / profile.max())
+
+            elif edge_type == "right":
+                profile = []
+                for y in range(y_min, y_max + 1):
+                    row = char_arr[y, x_min:x_max+1]
+                    dark_pixels = np.where(row < 200)[0]
+                    if len(dark_pixels) > 0:
+                        profile.append(len(row) - dark_pixels[-1] - 1)
+                    else:
+                        profile.append(x_max - x_min)
+                profile = np.array(profile, dtype=np.float32)
+                if profile.max() > 0:
+                    profile = 1.0 - (profile / profile.max())
+
+            elif edge_type == "top":
+                profile = []
+                for x in range(x_min, x_max + 1):
+                    col = char_arr[y_min:y_max+1, x]
+                    dark_pixels = np.where(col < 200)[0]
+                    if len(dark_pixels) > 0:
+                        profile.append(dark_pixels[0])
+                    else:
+                        profile.append(y_max - y_min)
+                profile = np.array(profile, dtype=np.float32)
+                if profile.max() > 0:
+                    profile = 1.0 - (profile / profile.max())
+
+            elif edge_type == "bottom":
+                profile = []
+                for x in range(x_min, x_max + 1):
+                    col = char_arr[y_min:y_max+1, x]
+                    dark_pixels = np.where(col < 200)[0]
+                    if len(dark_pixels) > 0:
+                        profile.append(len(col) - dark_pixels[-1] - 1)
+                    else:
+                        profile.append(y_max - y_min)
+                profile = np.array(profile, dtype=np.float32)
+                if profile.max() > 0:
+                    profile = 1.0 - (profile / profile.max())
+            else:
+                return None
+
+            self._fitz_profile_cache[cache_key] = profile
+            return profile
+
+        except Exception:
+            self._fitz_profile_cache[cache_key] = None
+            return None
 
     def _get_char_deviation_profile(self, char: str, edge_type: str) -> Optional[np.ndarray]:
         """
